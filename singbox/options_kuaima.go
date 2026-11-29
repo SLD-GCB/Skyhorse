@@ -51,6 +51,8 @@ type KuaimaInboundOptions struct {
 	ListenPortRange string                    `json:"listen_port_range,omitempty"`
 	ServerPorts     []string                  `json:"server_ports,omitempty"`
 	MaxStreams      int                       `json:"max_streams_per_connection,omitempty"`
+	AllowPrivate    bool                      `json:"allow_private,omitempty"`
+	AllowLoopback   bool                      `json:"allow_loopback,omitempty"`
 	PortHopEnabled  *bool                     `json:"port_hop_enabled,omitempty"`
 	PortRotate      int                       `json:"port_rotate_seconds,omitempty"`
 	UpMbps          int                       `json:"up_mbps,omitempty"`

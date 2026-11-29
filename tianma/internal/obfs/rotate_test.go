@@ -19,8 +19,14 @@ func TestRotatingRoundTrip(t *testing.T) {
 	}
 	defer client.Close()
 
-	wrappedClient := NewRotating(client, []byte("master"), 3600, 3600)
-	wrappedServer := NewRotating(server, []byte("master"), 3600, 3600)
+	wrappedClient, err := WrapClientKeys(client, [][]byte{[]byte("master")}, 3600*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrappedServer, err := WrapServerKeys(server, [][]byte{[]byte("master")})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	payload := []byte("rotation-ok")
 	if _, err := wrappedClient.WriteTo(payload, server.LocalAddr()); err != nil {
@@ -38,33 +44,20 @@ func TestRotatingRoundTrip(t *testing.T) {
 	}
 }
 
-func TestRotationKeyChangesPerEpoch(t *testing.T) {
-	first := rotationKey([]byte("master"), 1)
-	second := rotationKey([]byte("master"), 2)
-	if first == second {
-		t.Fatal("keys must differ per epoch")
-	}
-}
-
-func TestRotationRejectsOldEpoch(t *testing.T) {
-	server, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+func TestSalamanderTamperRejected(t *testing.T) {
+	ob, err := newSalamanderObfuscator([]byte("master"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer server.Close()
-	client, err := net.DialUDP("udp", nil, server.LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatal(err)
+	payload := []byte("authenticated")
+	wire := make([]byte, 128)
+	n := ob.Obfuscate(payload, wire)
+	if n == 0 {
+		t.Fatal("obfuscate failed")
 	}
-	defer client.Close()
-
-	wrappedServer := NewRotating(server, []byte("master"), 3600, 0)
-	if _, err := client.Write([]byte{0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}); err != nil {
-		t.Fatal(err)
-	}
-	_ = server.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	buffer := make([]byte, 64)
-	if _, _, err := wrappedServer.ReadFrom(buffer); err == nil {
-		t.Fatal("a stale epoch must be dropped")
+	wire[n-1] ^= 0x01
+	out := make([]byte, 128)
+	if got := ob.Deobfuscate(wire[:n], out); got != 0 {
+		t.Fatalf("tampered packet accepted: %d", got)
 	}
 }

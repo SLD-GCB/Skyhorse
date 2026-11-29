@@ -88,7 +88,21 @@ func (p *Policy) Check(ctx context.Context, host string, port uint16) (netip.Add
 			return netip.Addr{}, fmt.Errorf("policy: %s resolves to a blocked address: %w", host, err)
 		}
 	}
-	return addresses[0], nil
+	return dialAddress(addresses), nil
+}
+
+func dialAddress(addresses []netip.Addr) netip.Addr {
+	first := netip.Addr{}
+	for _, address := range addresses {
+		address = address.Unmap()
+		if address.Is4() {
+			return address
+		}
+		if !first.IsValid() {
+			first = address
+		}
+	}
+	return first
 }
 
 func (p *Policy) checkIP(ip netip.Addr) error {

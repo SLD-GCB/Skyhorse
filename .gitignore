@@ -6,7 +6,6 @@ _publish/
 _publish-horsebox/
 _publish-horseui/
 hysteria/
-kuaima/
 trojan/
 tuic/
 singbox/bin/
@@ -16,3 +15,5 @@ singbox/testdata/
 *.zip
 *.tar.gz
 *.new
+
+*.pfx

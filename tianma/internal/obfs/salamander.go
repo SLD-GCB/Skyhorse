@@ -1,11 +1,13 @@
 package obfs
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"fmt"
-	"math/rand"
 	"net"
 	"sync"
-	"time"
 
 	"golang.org/x/crypto/blake2b"
 )
@@ -13,6 +15,7 @@ import (
 const (
 	smPSKMinLen = 4
 	smSaltLen   = 8
+	smTagLen    = 16
 	smKeyLen    = blake2b.Size256
 )
 
@@ -24,9 +27,7 @@ var ErrPSKTooShort = fmt.Errorf("PSK must be at least %d bytes", smPSKMinLen)
 // the BLAKE2b-256 hash of a pre-shared key combined with a random salt.
 // Packet format: [8-byte salt][payload]
 type salamanderObfuscator struct {
-	PSK     []byte
-	RandSrc *rand.Rand
-
+	PSK      []byte
 	lk       sync.Mutex
 	keyInput []byte
 }
@@ -40,7 +41,6 @@ func newSalamanderObfuscator(psk []byte) (*salamanderObfuscator, error) {
 	copy(keyInput, pskCopy)
 	return &salamanderObfuscator{
 		PSK:      pskCopy,
-		RandSrc:  rand.New(rand.NewSource(time.Now().UnixNano())),
 		keyInput: keyInput,
 	}, nil
 }
@@ -57,29 +57,49 @@ func WrapPacketConnSalamander(conn net.PacketConn, psk []byte) (net.PacketConn, 
 }
 
 func (o *salamanderObfuscator) Obfuscate(in, out []byte) int {
-	outLen := len(in) + smSaltLen
+	outLen := smSaltLen + smTagLen + len(in)
 	if len(out) < outLen {
 		return 0
 	}
-	o.lk.Lock()
-	_, _ = o.RandSrc.Read(out[:smSaltLen])
-	key := o.keyLocked(out[:smSaltLen])
-	o.lk.Unlock()
-	for i, c := range in {
-		out[i+smSaltLen] = c ^ key[i%smKeyLen]
+	salt := out[:smSaltLen]
+	if _, err := rand.Read(salt); err != nil {
+		return 0
 	}
+	o.lk.Lock()
+	key := o.keyLocked(salt)
+	o.lk.Unlock()
+	ciphertext := out[smSaltLen+smTagLen : outLen]
+	for i, c := range in {
+		ciphertext[i] = c ^ key[i%smKeyLen]
+	}
+	mac := hmac.New(sha256.New, key[:])
+	_, _ = mac.Write(salt)
+	_, _ = mac.Write(ciphertext)
+	copy(out[smSaltLen:smSaltLen+smTagLen], mac.Sum(nil)[:smTagLen])
 	return outLen
 }
 
 func (o *salamanderObfuscator) Deobfuscate(in, out []byte) int {
-	outLen := len(in) - smSaltLen
-	if outLen <= 0 || len(out) < outLen {
+	if len(in) < smSaltLen+smTagLen+1 {
 		return 0
 	}
+	outLen := len(in) - smSaltLen - smTagLen
+	if len(out) < outLen {
+		return 0
+	}
+	salt := in[:smSaltLen]
+	tag := in[smSaltLen : smSaltLen+smTagLen]
+	ciphertext := in[smSaltLen+smTagLen:]
 	o.lk.Lock()
-	key := o.keyLocked(in[:smSaltLen])
+	key := o.keyLocked(salt)
 	o.lk.Unlock()
-	for i, c := range in[smSaltLen:] {
+	mac := hmac.New(sha256.New, key[:])
+	_, _ = mac.Write(salt)
+	_, _ = mac.Write(ciphertext)
+	if subtle.ConstantTimeCompare(tag, mac.Sum(nil)[:smTagLen]) != 1 {
+		return 0
+	}
+	for i, c := range ciphertext {
 		out[i] = c ^ key[i%smKeyLen]
 	}
 	return outLen

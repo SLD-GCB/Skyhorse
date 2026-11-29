@@ -36,18 +36,20 @@ func RegisterKuaimaInbound(registry *inbound.Registry) {
 // KuaimaInbound is a Kuaima server node.
 type KuaimaInbound struct {
 	inbound.Adapter
-	ctx        context.Context
-	logger     log.ContextLogger
-	router     adapter.Router
-	tlsConfig  *tls.Config
-	obfs       obfs.Config
-	verifier   *gate.Verifier
-	users      map[string]string
-	failure    string
-	listeners  []*listener.Listener
-	muxService *mux.Service
-	downBps    int
-	maxStreams int
+	ctx           context.Context
+	logger        log.ContextLogger
+	router        adapter.Router
+	tlsConfig     *tls.Config
+	obfs          obfs.Config
+	verifier      *gate.Verifier
+	users         map[string]string
+	failure       string
+	listeners     []*listener.Listener
+	muxService    *mux.Service
+	downBps       int
+	maxStreams    int
+	allowPrivate  bool
+	allowLoopback bool
 }
 
 // NewKuaimaInbound builds the node.
@@ -89,17 +91,19 @@ func NewKuaimaInbound(ctx context.Context, router adapter.Router, logger log.Con
 		obfsConfig.Keys = append(obfsConfig.Keys, obfs.Key{ID: key.ID, Password: key.Password})
 	}
 	node := &KuaimaInbound{
-		Adapter:    inbound.NewAdapter(TypeFastHorse, tag),
-		ctx:        ctx,
-		logger:     logger,
-		router:     router,
-		tlsConfig:  tlsConfig,
-		obfs:       obfsConfig,
-		verifier:   gate.NewVerifier(gate.Config{Password: options.Obfs.Password, NodeID: options.Gate.NodeID}),
-		users:      users,
-		failure:    options.Gate.FailureMode,
-		downBps:    options.DownMbps * 125000,
-		maxStreams: options.MaxStreams,
+		Adapter:       inbound.NewAdapter(TypeFastHorse, tag),
+		ctx:           ctx,
+		logger:        logger,
+		router:        router,
+		tlsConfig:     tlsConfig,
+		obfs:          obfsConfig,
+		verifier:      gate.NewVerifier(gate.Config{Password: options.Obfs.Password, NodeID: options.Gate.NodeID}),
+		users:         users,
+		failure:       options.Gate.FailureMode,
+		downBps:       options.DownMbps * 125000,
+		maxStreams:    options.MaxStreams,
+		allowPrivate:  options.AllowPrivate,
+		allowLoopback: options.AllowLoopback,
 	}
 	if node.maxStreams <= 0 {
 		node.maxStreams = 128
@@ -108,6 +112,9 @@ func NewKuaimaInbound(ctx context.Context, router adapter.Router, logger log.Con
 		Inbound:     tag,
 		InboundType: TypeFastHorse,
 		Network:     N.NetworkTCP,
+	}, func(ctx context.Context, destination M.Socksaddr) error {
+		_, err := resolveKuaimaTarget(ctx, destination.String(), options.AllowPrivate, options.AllowLoopback)
+		return err
 	})
 	if err != nil {
 		return nil, E.Cause(err, "kuaima: mux")
@@ -169,6 +176,18 @@ func (h *KuaimaInbound) NewConnection(ctx context.Context, conn net.Conn, metada
 		if !ok || name != gateUser || h.users[name] != password {
 			return E.New("kuaima: bad credentials")
 		}
+		authority := r.Header.Get("-connect-authority")
+		if authority == "" {
+			authority = r.Host
+		}
+		if authority == "" {
+			authority = r.URL.Host
+		}
+		if authority != "mux" {
+			if _, err := h.resolveTarget(ctx, authority); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	server.Route = func(ctx context.Context, stream net.Conn, authority string) error {
@@ -176,11 +195,15 @@ func (h *KuaimaInbound) NewConnection(ctx context.Context, conn net.Conn, metada
 			h.muxService.NewConnectionEx(ctx, stream, metadata.Source, M.Socksaddr{}, func(error) {})
 			return nil
 		}
+		target, err := h.resolveTarget(ctx, authority)
+		if err != nil {
+			return err
+		}
 		streamMetadata := adapter.InboundContext{
 			Inbound:     h.Tag(),
 			InboundType: h.Type(),
 			Source:      metadata.Source,
-			Destination: M.ParseSocksaddr(authority).Unwrap(),
+			Destination: M.ParseSocksaddr(target).Unwrap(),
 			User:        user,
 		}
 		done := make(chan struct{})
@@ -195,7 +218,11 @@ func (h *KuaimaInbound) NewConnection(ctx context.Context, conn net.Conn, metada
 		return nil
 	}
 	server.RouteUDP = func(ctx context.Context, stream net.Conn, authority string) error {
-		target, err := net.ResolveUDPAddr("udp", authority)
+		targetText, err := h.resolveTarget(ctx, authority)
+		if err != nil {
+			return err
+		}
+		target, err := net.ResolveUDPAddr("udp", targetText)
 		if err != nil {
 			return err
 		}
@@ -297,6 +324,60 @@ func kuaimaPorts(spec string, fallback uint16) ([]uint16, error) {
 		return nil, E.New("kuaima: no ports")
 	}
 	return ports, nil
+}
+
+func (h *KuaimaInbound) resolveTarget(ctx context.Context, authority string) (string, error) {
+	return resolveKuaimaTarget(ctx, authority, h.allowPrivate, h.allowLoopback)
+}
+
+func resolveKuaimaTarget(ctx context.Context, authority string, allowPrivate, allowLoopback bool) (string, error) {
+	host, portText, err := net.SplitHostPort(strings.TrimSpace(authority))
+	if err != nil {
+		return "", E.New("kuaima: bad target")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", E.New("kuaima: bad target port")
+	}
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		ips, err = net.DefaultResolver.LookupIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return "", E.New("kuaima: resolve target")
+		}
+	}
+	for _, ip := range ips {
+		if ip.IsLoopback() && !allowLoopback {
+			return "", E.New("kuaima: loopback target denied")
+		}
+		if kuaimaPrivateIP(ip) && !allowPrivate {
+			return "", E.New("kuaima: private target denied")
+		}
+	}
+	return net.JoinHostPort(kuaimaPreferredIP(ips).String(), strconv.Itoa(port)), nil
+}
+
+// kuaimaPreferredIP 优先 IPv4，避免服务器 IPv6 不通时被 DNS 的第一条 IPv6 拖死。
+func kuaimaPreferredIP(ips []net.IP) net.IP {
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			return ip
+		}
+	}
+	return ips[0]
+}
+
+func kuaimaPrivateIP(ip net.IP) bool {
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return true
+	}
+	return false
 }
 
 func kuaimaBasicUser(header string) (string, string, bool) {

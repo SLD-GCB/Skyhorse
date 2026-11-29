@@ -37,6 +37,8 @@ type failureState struct {
 	blockedUntil time.Time
 }
 
+const maxFailureEntries = 10000
+
 // New compiles the configuration with defaults.
 func New(config Config) *Guard {
 	compiled := &Guard{
@@ -79,12 +81,16 @@ func (g *Guard) sweepLoop() {
 	for range ticker.C {
 		now := time.Now()
 		g.mutex.Lock()
-		for ip, state := range g.failures {
-			if now.After(state.blockedUntil) && now.Sub(state.windowStart) > g.window {
-				delete(g.failures, ip)
-			}
-		}
+		g.sweepLocked(now)
 		g.mutex.Unlock()
+	}
+}
+
+func (g *Guard) sweepLocked(now time.Time) {
+	for ip, state := range g.failures {
+		if now.After(state.blockedUntil) && now.Sub(state.windowStart) > g.window {
+			delete(g.failures, ip)
+		}
 	}
 }
 
@@ -131,8 +137,22 @@ func (g *Guard) RecordAuthFailure(ip string) {
 	defer g.mutex.Unlock()
 
 	now := time.Now()
+	g.sweepLocked(now)
 	state, ok := g.failures[ip]
 	if !ok || now.Sub(state.windowStart) > g.window {
+		if !ok && len(g.failures) >= maxFailureEntries {
+			var oldestIP string
+			var oldest time.Time
+			for key, candidate := range g.failures {
+				if oldestIP == "" || candidate.windowStart.Before(oldest) {
+					oldestIP = key
+					oldest = candidate.windowStart
+				}
+			}
+			if oldestIP != "" {
+				delete(g.failures, oldestIP)
+			}
+		}
 		state = &failureState{windowStart: now}
 		g.failures[ip] = state
 	}

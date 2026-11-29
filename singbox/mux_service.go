@@ -36,9 +36,19 @@ func (a dummyAddr) String() string  { return string(a) }
 type muxHandler struct {
 	router  adapter.Router
 	inbound adapter.InboundContext
+	check   func(context.Context, M.Socksaddr) error
 }
 
 func (h *muxHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if h.check != nil {
+		if err := h.check(ctx, destination); err != nil {
+			_ = conn.Close()
+			if onClose != nil {
+				onClose(err)
+			}
+			return
+		}
+	}
 	metadata := h.inbound
 	metadata.Source = source
 	metadata.Destination = destination
@@ -46,16 +56,25 @@ func (h *muxHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source 
 }
 
 func (h *muxHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if h.check != nil {
+		if err := h.check(ctx, destination); err != nil {
+			_ = conn.Close()
+			if onClose != nil {
+				onClose(err)
+			}
+			return
+		}
+	}
 	metadata := h.inbound
 	metadata.Source = source
 	metadata.Destination = destination
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func newMuxService(logger log.ContextLogger, router adapter.Router, inbound adapter.InboundContext) (*mux.Service, error) {
+func newMuxService(logger log.ContextLogger, router adapter.Router, inbound adapter.InboundContext, check func(context.Context, M.Socksaddr) error) (*mux.Service, error) {
 	return mux.NewService(mux.ServiceOptions{
 		NewStreamContext: func(ctx context.Context, conn net.Conn) context.Context { return ctx },
 		Logger:           logger,
-		HandlerEx:        &muxHandler{router: router, inbound: inbound},
+		HandlerEx:        &muxHandler{router: router, inbound: inbound, check: check},
 	})
 }
