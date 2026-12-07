@@ -22,7 +22,12 @@ func ServerTLS(certificatePath, keyPath string) (*tls.Config, error) {
 	return &tls.Config{
 		Certificates: []tls.Certificate{certificate},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{"h3"},
+		CurvePreferences: []tls.CurveID{
+			tls.X25519MLKEM768,
+			tls.X25519,
+			tls.CurveP256,
+		},
+		NextProtos: []string{"h3"},
 	}, nil
 }
 
@@ -32,6 +37,11 @@ func ClientTLS(serverName string, pin []byte, insecure bool) (*tls.Config, error
 	config := &tls.Config{
 		ServerName: serverName,
 		MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{
+			tls.X25519MLKEM768,
+			tls.X25519,
+			tls.CurveP256,
+		},
 		NextProtos: []string{"h3"},
 	}
 	switch {
